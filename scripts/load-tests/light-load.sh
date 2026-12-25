@@ -1,20 +1,8 @@
 #!/bin/bash
+# 500 req/s spread over 50 clients.
+# Extra arguments go to the load tester, such as -servers host1:50051,host2:50051
+set -euo pipefail
+cd "$(dirname "$0")/../.."
 
-echo "Light-Load Test: 500 requests/sec"
-echo "Duration: 20 seconds"
-echo "Total: 10,000 requests"
-echo ""
-
-ghz --insecure \
-    --proto proto/ratelimiter.proto \
-    --call ratelimiter.RateLimiter/CheckLimit \
-    -d '{"client_id": "load-test-{{.RequestNumber}}", "tokens_requested": 1}' \
-    -c 25 \
-    --rps 500 \
-    --duration 60s \
-    localhost:50051
-
-echo ""
-echo "Light-Load Test Completed"
-
-chmod +x scripts/load-tests/light-load.sh
+echo "Light load"
+exec go run ./cmd/loadtest -rps 500 -concurrency 25 "$@"

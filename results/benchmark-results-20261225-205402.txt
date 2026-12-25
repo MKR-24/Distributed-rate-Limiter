@@ -1,0 +1,51 @@
+Benchmark results - Fri Dec 25 20:54:02 UTC 2026
+
+Light load
+Servers:      3
+Load:         10000 requests, 50 clients, 25 concurrent, target 500 req/s
+Achieved:     500 req/s over 20.0 s
+Latency:      p50 440µs, p95 570µs, p99 660µs, max 1.92ms
+Allowed:      6650 (limit permits at most 6650)
+Denied:       3350
+Errors:       0
+PASS: the limit held
+
+Medium load
+Servers:      3
+Load:         40000 requests, 50 clients, 50 concurrent, target 2000 req/s
+Achieved:     2000 req/s over 20.0 s
+Latency:      p50 380µs, p95 550µs, p99 690µs, max 2.5ms
+Allowed:      6650 (limit permits at most 6650)
+Denied:       33350
+Errors:       0
+PASS: the limit held
+
+Heavy load
+Servers:      3
+Load:         60000 requests, 50 clients, 75 concurrent, target 3000 req/s
+Achieved:     3000 req/s over 20.0 s
+Latency:      p50 320µs, p95 530µs, p99 680µs, max 2.37ms
+Allowed:      6650 (limit permits at most 6650)
+Denied:       53350
+Errors:       0
+PASS: the limit held
+
+Stress test
+Servers:      3
+Load:         300000 requests, 50 clients, 300 concurrent, target 15000 req/s
+Achieved:     15000 req/s over 20.0 s
+Latency:      p50 450µs, p95 1.67ms, p99 3.03ms, max 21.36ms
+Allowed:      6650 (limit permits at most 6650)
+Denied:       293350
+Errors:       0
+PASS: the limit held
+
+Hot client
+Servers:      3
+Load:         300000 requests, 1 clients, 200 concurrent, target 15000 req/s
+Achieved:     14999 req/s over 20.0 s
+Latency:      p50 450µs, p95 1.69ms, p99 3.34ms, max 18.57ms
+Allowed:      133 (limit permits at most 133)
+Denied:       299867
+Errors:       0
+PASS: the limit held
