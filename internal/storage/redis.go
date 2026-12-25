@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"strconv"
 	"time"
 
@@ -114,6 +115,13 @@ func (r *RedisStorage) TakeTokens(clientID string, capacity int32, refillRate fl
 func IsUnavailable(err error) bool {
 	var reply redis.Error
 	return err != nil && !errors.As(err, &reply) && !errors.Is(err, redis.ErrPoolTimeout)
+}
+
+// IsConnectionLost reports whether err means Redis could not be reached, but not
+// because it was too slow to answer. A new connection may work right away.
+func IsConnectionLost(err error) bool {
+	var netErr net.Error
+	return IsUnavailable(err) && !(errors.As(err, &netErr) && netErr.Timeout())
 }
 
 //DeleteTokenBucket deletes the token bucket from Redis
