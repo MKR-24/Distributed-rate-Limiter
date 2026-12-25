@@ -1,6 +1,9 @@
 package ratelimiter
 
 import (
+	"bytes"
+	"io"
+	"net"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -173,5 +176,96 @@ func TestBucketTTL_OutlastsFullRefill(t *testing.T) {
 		if got := bucketTTL(NewConfig(test.capacity, test.rate)); got != test.want {
 			t.Errorf("capacity %d at %g/s: got TTL %v, want %v", test.capacity, test.rate, got, test.want)
 		}
+	}
+}
+
+// flakyProxy forwards connections to a Redis server and can lose one of them.
+type flakyProxy struct {
+	net.Listener
+	dropNextScript atomic.Bool // close the connection that sends the next script call
+}
+
+func newFlakyProxy(t *testing.T, redisAddr string) *flakyProxy {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { listener.Close() })
+
+	proxy := &flakyProxy{Listener: listener}
+	go func() {
+		for {
+			client, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			go proxy.forward(client, redisAddr)
+		}
+	}()
+	return proxy
+}
+
+func (p *flakyProxy) forward(client net.Conn, redisAddr string) {
+	defer client.Close()
+	server, err := net.Dial("tcp", redisAddr)
+	if err != nil {
+		return
+	}
+	defer server.Close()
+	go io.Copy(client, server)
+
+	buf := make([]byte, 4096)
+	for {
+		n, err := client.Read(buf)
+		if err != nil {
+			return
+		}
+		if bytes.Contains(bytes.ToLower(buf[:n]), []byte("evalsha")) && p.dropNextScript.CompareAndSwap(true, false) {
+			return
+		}
+		if _, err := server.Write(buf[:n]); err != nil {
+			return
+		}
+	}
+}
+
+func TestRedisManager_LostConnectionDoesNotLoosenLimit(t *testing.T) {
+	mr := miniredis.RunT(t)
+	proxy := newFlakyProxy(t, mr.Addr())
+	rm := newTestManager(t, proxy.Addr().String(), 10)
+	if got := countAllowed(rm, "client", 20); got != 10 {
+		t.Fatalf("allowed %d requests, want 10", got)
+	}
+
+	proxy.dropNextScript.Store(true)
+	if got := countAllowed(rm, "client", 20); got != 0 {
+		t.Errorf("allowed %d requests over the limit after losing one connection", got)
+	}
+	if proxy.dropNextScript.Load() {
+		t.Error("the test did not drop a connection")
+	}
+	if rm.Degraded() {
+		t.Error("one lost connection must not disable Redis")
+	}
+}
+
+func TestRedisManager_RefillsAfterClockIsSetBack(t *testing.T) {
+	mr := miniredis.RunT(t)
+	start := time.Now()
+	mr.SetTime(start)
+	rm := NewRedisManager(NewConfig(10, 2), mr.Addr(), "", 0)
+	defer rm.Close()
+	rm.CheckLimit("client", 10)
+
+	start = start.Add(-time.Hour)
+	mr.SetTime(start)
+	if allowed, _, _ := rm.CheckLimit("client", 1); allowed {
+		t.Error("setting the clock back must not add tokens")
+	}
+
+	mr.SetTime(start.Add(2 * time.Second))
+	if remaining, _, _, _ := rm.GetStatus("client"); remaining != 4 {
+		t.Errorf("got %d tokens 2 seconds later, want 4", remaining)
 	}
 }

@@ -61,7 +61,15 @@ local state = redis.call('HMGET', KEYS[1], 'tokens', 'last_refill')
 local tokens = tonumber(state[1] or '') or capacity
 local last = tonumber(state[2] or '') or now
 
-local elapsed = math.max(0, now - last) / 1000
+if now < last then
+	-- The clock was set back. Refill from now on, not once it has caught up.
+	last = now
+	if requested > 0 then
+		redis.call('HSET', KEYS[1], 'last_refill', string.format('%.0f', now))
+	end
+end
+
+local elapsed = (now - last) / 1000
 tokens = math.min(capacity, tokens + elapsed * rate)
 
 local allowed = 0
