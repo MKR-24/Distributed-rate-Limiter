@@ -8,9 +8,10 @@ data:
     server:
       port: 50051
       host: "0.0.0.0"
+      metrics_port: 8080
     ratelimiter:
-      default-capacity: 100
-      default-refill-rate: 1.67
+      default_capacity: 100
+      default_refill_rate: 1.67
     redis:
       enabled: true
       host: "redis-service"

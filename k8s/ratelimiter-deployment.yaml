@@ -24,13 +24,10 @@ spec:
           name: grpc
         - containerPort: 8080
           name: metrics
-        env:
-        - name: REDIS_HOST
-          value: "redis-service"
-        - name: REDIS_PORT
-          value: "6379"
-        - name: REDIS_ENABLED
-          value: "true"
+        volumeMounts:
+        - name: config
+          mountPath: /app/config
+          readOnly: true
         resources:
           requests:
             memory: "128Mi"
@@ -50,6 +47,10 @@ spec:
             port: 8080
           initialDelaySeconds: 5
           periodSeconds: 5
+      volumes:
+      - name: config
+        configMap:
+          name: ratelimiter-config
 ---
 apiVersion: v1
 kind: Service
