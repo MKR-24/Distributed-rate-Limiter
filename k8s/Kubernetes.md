@@ -2,7 +2,7 @@
 
 ## Overview
 
-The distributed rate limiter is designed for production Kubernetes deployment with high availability, auto-scaling, and distributed state management. The deployment architecture supports horizontal scaling, automatic failover, and zero-downtime updates.
+The distributed rate limiter runs on Kubernetes as several replicas that share one Redis, with autoscaling based on CPU and memory.
 
 ## Architecture
 ```
@@ -105,31 +105,31 @@ kind load docker-image distributed-rate-limiter-ratelimiter:latest --name rateli
 docker tag distributed-rate-limiter-ratelimiter:latest gcr.io/PROJECT_ID/ratelimiter:v1.0.0
 docker push gcr.io/PROJECT_ID/ratelimiter:v1.0.0
 
-# Update kubernetes/ratelimiter-deployment.yaml to use the registry image
+# Update k8s/ratelimiter-deployment.yaml to use the registry image
 ```
 
 ### Step 2: Deploy to Kubernetes
 ```bash
 # Create namespace
-kubectl apply -f kubernetes/namespace.yaml
+kubectl apply -f k8s/namespace.yaml
 
 # Deploy Redis
-kubectl apply -f kubernetes/redis-deployment.yaml
+kubectl apply -f k8s/redis-deployment.yaml
 
 # Wait for Redis to be ready
 kubectl wait --for=condition=ready pod -l app=redis -n ratelimiter --timeout=60s
 
 # Deploy ConfigMap
-kubectl apply -f kubernetes/configmap.yaml
+kubectl apply -f k8s/configmap.yaml
 
 # Deploy Rate Limiter
-kubectl apply -f kubernetes/ratelimiter-deployment.yaml
+kubectl apply -f k8s/ratelimiter-deployment.yaml
 
 # Wait for Rate Limiter pods
 kubectl wait --for=condition=ready pod -l app=ratelimiter -n ratelimiter --timeout=120s
 
 # Deploy HPA
-kubectl apply -f kubernetes/hpa.yaml
+kubectl apply -f k8s/hpa.yaml
 ```
 
 ### Step 3: Verify Deployment
@@ -180,19 +180,7 @@ kubectl get pods -n ratelimiter -w
 
 ### Generate Load
 ```bash
-# Using ghz for gRPC load testing
-ghz --insecure \
-  --call ratelimiter.RateLimiter/CheckLimit \
-  -d '{"client_id":"loadtest-{{.RequestNumber}}", "tokens_requested":1}' \
-  -c 200 \
-  -n 100000 \
-  --rps 5000 \
-  localhost:50051
-
-# Or using the test client
-for i in {1..20}; do
-  ./bin/client -client "k8s-test-$i" -requests 200 -interval 10ms &
-done
+./scripts/load-tests/stress-test.sh -duration 2m
 ```
 
 Observe pods scaling from 3 to higher numbers as CPU utilization increases.
@@ -209,7 +197,7 @@ curl http://localhost:8080/metrics
 ```
 
 Key metrics:
-- `rate_limiter_request_total` - Total requests by client and outcome
+- `rate_limiter_request_total` - Total requests by outcome
 - `rate_limiter_hits_total` - Total rate limit denials
 - `rate_limiter_active_clients` - Number of tracked clients
 - `rate_limiter_token_bucket_size` - Current token levels
@@ -217,12 +205,11 @@ Key metrics:
 
 ### Grafana Dashboards
 
-Import dashboards from `monitoring/grafana/dashboards/` to visualize:
-- Request throughput
-- Rate limit hit rate
-- Token bucket levels
-- P50/P95/P99 latency
-- Pod resource utilization
+Import the dashboard from `monitoring/grafana/provisioning/dashboards/` to visualize:
+- Requests per second, by outcome
+- Total rate limit hits
+- Active client count
+- Request latency (p95)
 
 ## Production Considerations
 
@@ -267,11 +254,6 @@ For production, upgrade to Redis Cluster or Redis Sentinel:
 5. **mTLS**: Enable mutual TLS for gRPC connections
 
 ### Resource Optimization
-
-Based on load testing results:
-- 500 req/s: 1 pod sufficient
-- 2,000 req/s: 2-3 pods recommended
-- 3,000+ req/s: 3-5 pods with potential Redis scaling
 
 Adjust HPA thresholds based on your traffic patterns.
 
@@ -367,7 +349,7 @@ kubectl rollout restart deployment/ratelimiter -n ratelimiter
 kubectl delete namespace ratelimiter
 
 # Or delete individual resources
-kubectl delete -f kubernetes/
+kubectl delete -f k8s/
 ```
 
 ## Manifest Files
@@ -382,14 +364,5 @@ All Kubernetes manifests are located in the `k8s/` directory:
 
 ## Performance in Kubernetes
 
-Based on load testing, the Kubernetes deployment achieves:
-- 3,000+ requests/second sustained throughput
-- Sub-2ms average latency
-- Linear scaling with additional pods
-- Zero-downtime rolling updates
-- Automatic recovery from pod failures
-
-
----
-
-**Status**: Project Completed
+The load tests have not been run on Kubernetes. See [PERFORMANCE.md](../PERFORMANCE.md) for results
+on a single machine.

@@ -1,20 +1,8 @@
 #!/bin/bash
+# 15,000 req/s spread over 50 clients, to find the maximum throughput.
+# Extra arguments go to the load tester, such as -servers host1:50051,host2:50051
+set -euo pipefail
+cd "$(dirname "$0")/../.."
 
-echo "Stress Test"
-echo "Duration: 30 seconds"
-echo "Total: 15,000 requests/sec"
-echo ""
-
-ghz --insecure \
-    --proto proto/ratelimiter.proto \
-    --call ratelimiter.RateLimiter/CheckLimit \
-    -d '{"client_id": "load-test-{{.RequestNumber}}", "tokens_requested": 1}' \
-    -c 300 \
-    --rps 15000 \
-    --duation 60s \
-    localhost:50051
-
-echo ""
-echo "Stress Test Completed"
-
-chmod +x scripts/load-tests/stress-test.sh
+echo "Stress test"
+exec go run ./cmd/loadtest -rps 15000 -concurrency 300 "$@"

@@ -1,4 +1,6 @@
 #!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
 
 echo "☸️  Deploying to Kubernetes..."
 echo ""
@@ -15,14 +17,15 @@ echo ""
 
 # Build and load image
 echo "📦 Building Docker image..."
-docker-compose build ratelimiter
-
-echo "📤 Loading image into cluster..."
+IMAGE=distributed-rate-limiter-ratelimiter:latest
 if command -v minikube &>/dev/null; then
-    eval $(minikube docker-env)
-    docker-compose build ratelimiter
-elif command -v kind &>/dev/null; then
-    kind load docker-image distributed-rate-limiter-ratelimiter:latest
+    eval "$(minikube docker-env)" # build directly in the cluster
+    docker build -t "$IMAGE" .
+else
+    docker build -t "$IMAGE" .
+    if command -v kind &>/dev/null; then
+        kind load docker-image "$IMAGE" --name "${KIND_CLUSTER:-ratelimiter}"
+    fi
 fi
 
 echo ""

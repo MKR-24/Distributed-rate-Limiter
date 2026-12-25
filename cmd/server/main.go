@@ -26,14 +26,16 @@ import (
 //RateLimiterService defines the interface for both in-memory and Redis backed rate limiters
 type RateLimiterService interface {
 	CheckLimit(clientID string, tokensRequested int32) (bool, int32, int64)
-	GetStatus(clientID string) (int32, int32, float64)
+	GetStatus(clientID string) (int32, int32, float64, int64)
 	GetClientCount() int
+	Close() error
 }
 
 // server is used to implement the RateLimiter grpc Service
 type server struct {
 	pb.UnimplementedRateLimiterServer
 	limiter RateLimiterService
+	capacity int32
 }
 
 func (s *server) CheckLimit(ctx context.Context, req *pb.CheckLimitRequest) (*pb.CheckLimitResponse, error) {
@@ -51,6 +53,11 @@ func (s *server) CheckLimit(ctx context.Context, req *pb.CheckLimitRequest) (*pb
 	tokensRequested := req.TokensRequested
 	if tokensRequested <= 0 {
 		tokensRequested = 1 // Default to 1 token if not specified
+	}
+
+	// A bucket never holds more than its capacity, so retrying could not help
+	if tokensRequested > s.capacity {
+		return nil, status.Errorf(codes.InvalidArgument, "tokens_requested %d exceeds the bucket capacity of %d", tokensRequested, s.capacity)
 	}
 
 	// Check rate limit
@@ -91,13 +98,13 @@ func (s *server) GetStatus(ctx context.Context, req *pb.GetStatusRequest) (*pb.G
 	if req.ClientId == "" {
 		return nil, status.Error(codes.InvalidArgument, "ClientId is required")
 	}
-	remaining, capacity , refillRate := s.limiter.GetStatus(req.ClientId)
+	remaining, capacity, refillRate, nextRefillMs := s.limiter.GetStatus(req.ClientId)
 
 	response := &pb.GetStatusResponse{
 		RemainingTokens: remaining,
 		Capacity:        capacity,
 		RefillRate:      refillRate,
-		NextRefillMs:    0,
+		NextRefillMs:    nextRefillMs,
 	}
 
 	log.Printf("Status for ClientID %s: Remaining=%d, Capacity=%d, RefillRate=%.2f", req.ClientId, remaining, capacity, refillRate)
@@ -122,11 +129,11 @@ func main() {
 		redisAddr := fmt.Sprintf("%s:%d", config.Redis.Host, config.Redis.Port)
 		redisManager = ratelimiter.NewRedisManager(rlConfig, redisAddr, "", 0)
 		limiter = redisManager
-		defer redisManager.Close()
 	} else {
 		log.Printf("Using in-memory rate limiter")
 		limiter = ratelimiter.NewManager(rlConfig)
 	}
+	defer limiter.Close()
 
 	// Start Prometheus metrics server
 	go func() {
@@ -141,7 +148,7 @@ func main() {
 			}
 			w.Write([]byte("OK"))
 		})
-		metricsAddr := ":8080"
+		metricsAddr := fmt.Sprintf(":%d", config.Server.MetricsPort)
 		log.Printf("Starting metrics server on %s", metricsAddr)
 		log.Printf("  -Metrics Endpoint: http://localhost%s/metrics", metricsAddr)
 		log.Printf("  -Health Endpoint: http://localhost%s/health", metricsAddr)
@@ -162,7 +169,7 @@ func main() {
 
 	// Set up gRPC server
 	grpcServer := grpc.NewServer()
-	pb.RegisterRateLimiterServer(grpcServer, &server{limiter: limiter})
+	pb.RegisterRateLimiterServer(grpcServer, &server{limiter: limiter, capacity: rlConfig.Capacity})
 	// Enable reflection for debugging with grpcurl
 	reflection.Register(grpcServer)
 

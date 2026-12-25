@@ -78,8 +78,8 @@ func TestRedisManager_RefillsAndReportsStatus(t *testing.T) {
 
 	mr.SetTime(start.Add(2 * time.Second))
 	for i := 0; i < 2; i++ { // reading the status must not take tokens
-		if remaining, _, _ := rm.GetStatus("client"); remaining != 4 {
-			t.Errorf("status shows %d tokens after refill, want 4", remaining)
+		if remaining, _, _, nextMs := rm.GetStatus("client"); remaining != 4 || nextMs != 500 {
+			t.Errorf("status shows %d tokens, next in %d ms after refill, want 4, 500", remaining, nextMs)
 		}
 	}
 }
@@ -144,5 +144,21 @@ func TestRedisManager_ErrorForOneClientDoesNotAffectOthers(t *testing.T) {
 	}
 	if rm.Degraded() {
 		t.Error("an error reply for one key must not disable Redis for everyone")
+	}
+}
+
+func TestBucketTTL_OutlastsFullRefill(t *testing.T) {
+	for _, test := range []struct {
+		capacity int32
+		rate     float64
+		want     time.Duration
+	}{
+		{100, 1.67, 10 * time.Minute},
+		{1000, 1, 1000 * time.Second},
+		{100, 1e-300, 10 * 365 * 24 * time.Hour},
+	} {
+		if got := bucketTTL(NewConfig(test.capacity, test.rate)); got != test.want {
+			t.Errorf("capacity %d at %g/s: got TTL %v, want %v", test.capacity, test.rate, got, test.want)
+		}
 	}
 }

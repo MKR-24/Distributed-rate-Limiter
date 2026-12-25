@@ -57,17 +57,6 @@ fmt:
 lint:
 	golangci-lint run
 
-#Help command
-help:
-	@echo "Available commands:"
-	@echo "  make proto          - Generate protobuf code"
-	@echo "  make clean          - Clean up generated files"
-	@echo "  make build          - Build server and client binaries"
-	@echo "  make run-server     - Run the server"
-	@echo "  make run-client     - Run the client"
-	@echo "  make client-test    - Run client with custom number of requests"
-	@echo "  make test           - Run tests"
-
 #Docker commands
 .PHONY:	docker-build	docker-up	docker-down	docker-logs	docker-clean
 
@@ -96,7 +85,7 @@ docker-restart:
 	@echo "Docker containers restarted."
 
 #Monitoring commands
-.PHONY:	monnitoring-up	monitoring-down	grafana	prometheus	metrics
+.PHONY:	monitoring-up	monitoring-down	grafana	prometheus	metrics
 
 monitoring-up:
 	docker-compose  up -d	prometheus grafana
@@ -120,7 +109,7 @@ metrics:
 	@curl -s http://localhost:8080/metrics | grep	rate_limiter	| grep -v	"^#"
 
 #Load testing commands
-.PHONY:	load-test-light	load-test-medium	load-test-heavy	load-test-stress	load-test-all
+.PHONY:	load-test-light	load-test-medium	load-test-heavy	load-test-stress	load-test-hot	load-test-all
 
 load-test-light:
 	@./scripts/load-tests/light-load.sh
@@ -133,6 +122,9 @@ load-test-heavy:
 
 load-test-stress:
 	@./scripts/load-tests/stress-test.sh
+
+load-test-hot:
+	@./scripts/load-tests/hot-client.sh
 
 load-test-all:
 	@./scripts/run.sh
@@ -164,7 +156,9 @@ help:
 	@echo "  make load-test-light - Run light load test"
 	@echo "  make load-test-medium- Run medium load test"
 	@echo "  make load-test-heavy - Run heavy load test"
-	@echo "  make load-test-all   - Run all tests"
+	@echo "  make load-test-stress- Run stress test"
+	@echo "  make load-test-hot   - Run single-client contention test"
+	@echo "  make load-test-all   - Run all load tests"
 	@echo ""
 	@echo "Other:"
 	@echo "  make test            - Run unit tests"

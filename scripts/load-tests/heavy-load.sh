@@ -1,20 +1,8 @@
 #!/bin/bash
+# 3,000 req/s spread over 50 clients.
+# Extra arguments go to the load tester, such as -servers host1:50051,host2:50051
+set -euo pipefail
+cd "$(dirname "$0")/../.."
 
-echo "Heavy-Load Test: 3,000 requests/sec"
-echo "Duration: 20 seconds"
-echo "Total: 60,000 requests"
-echo ""
-
-ghz --insecure \
-    --proto proto/ratelimiter.proto \
-    --call ratelimiter.RateLimiter/CheckLimit \
-    -d '{"client_id": "load-test-{{.RequestNumber}}", "tokens_requested": 1}' \
-    -c 75 \
-    --rps 3000 \
-    --duration 60s \
-    localhost:50051
-
-echo ""
-echo "Heavy-Load Test Completed"
-
-chmod +x scripts/load-tests/heavy-load.sh
+echo "Heavy load"
+exec go run ./cmd/loadtest -rps 3000 -concurrency 75 "$@"

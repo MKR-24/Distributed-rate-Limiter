@@ -1,19 +1,19 @@
 # Distributed Rate Limiter Service
 
-A production-ready, horizontally scalable distributed rate limiter built with Go, gRPC, and Redis. Implements the token bucket algorithm for fair and efficient API rate limiting with distributed state coordination.
+A distributed rate limiter built with Go, gRPC, and Redis. It implements the token bucket algorithm, and several server instances can share one limit through Redis.
 
 ## Overview
 
-This rate limiter service provides high-performance, distributed rate limiting for protecting APIs and services from abuse. It achieves 3,000+ requests/second with sub-2ms latency while maintaining accurate rate limits across multiple server instances using Redis for state coordination.
+Each client gets a token bucket in Redis. Checking and updating it is one atomic step, so the limit holds under concurrent requests to any number of instances. If Redis is unavailable, each instance enforces the limit on its own until Redis returns.
 
 ## Key Features
 
 - **Token Bucket Algorithm**: Fair rate limiting with burst handling
 - **Distributed Architecture**: Redis-backed state sharing across multiple instances
-- **High Performance**: 3,000+ req/s with p99 latency under 20ms
+- **Load Tested**: up to 15,000 req/s on one machine, with a check that the limit holds
 - **gRPC API**: Efficient binary protocol for low-latency communication
 - **Auto-Scaling**: Kubernetes HPA for automatic horizontal scaling
-- **Production Monitoring**: Prometheus metrics and Grafana dashboards
+- **Monitoring**: Prometheus metrics and Grafana dashboards
 - **Docker Ready**: Complete containerization with Docker Compose
 - **Graceful Degradation**: Automatic fallback to in-memory mode if Redis unavailable
 
@@ -41,28 +41,28 @@ This rate limiter service provides high-performance, distributed rate limiting f
             └──────────────┘
 ```
 
-## Performance Benchmarks
+## Performance
 
-Based on comprehensive load testing:
+One server, 20 seconds per test, 50 clients with a limit of 100 tokens refilled at 1.67/s:
 
-| Metric | Light (500/s) | Medium (2K/s) | Heavy (3K/s) |
-|--------|---------------|---------------|--------------|
-| Throughput | 500 req/s | 2,000 req/s | 3,000 req/s |
-| Avg Latency | 0.98 ms | 1.83 ms | 1.57 ms |
-| p95 Latency | 1.39 ms | 5.13 ms | 3.18 ms |
-| p99 Latency | 1.77 ms | 18.71 ms | 12.00 ms |
-| Success Rate | 100% | 100% | 100% |
+| Load | p50 | p95 | p99 | Allowed / permitted |
+|---|---|---|---|---|
+| 500 req/s | 0.45 ms | 0.61 ms | 0.74 ms | 6,650 / 6,650 |
+| 3,000 req/s | 0.33 ms | 0.58 ms | 0.77 ms | 6,650 / 6,650 |
+| 15,000 req/s | 0.32 ms | 0.89 ms | 1.53 ms | 6,650 / 6,650 |
 
-See [PERFORMANCE.md](PERFORMANCE.md) for detailed benchmark results.
+The load generator, server and Redis shared one 4-core machine, so these numbers include no network
+latency. See [PERFORMANCE.md](PERFORMANCE.md) for all results, including three servers sharing one
+Redis, and for what the tests do not cover.
 
 ## Quick Start
 
 ### Prerequisites
 
-- Go 1.21+
+- Go 1.24+
 - Docker and Docker Compose
 - Redis (for distributed mode)
-- Protocol Buffers compiler
+- Protocol Buffers compiler (only to change the API)
 
 ### Installation
 ```bash
@@ -72,9 +72,6 @@ cd distributed-rate-limiter
 
 # Install dependencies
 go mod download
-
-# Generate protobuf code
-make proto
 
 # Build binaries
 make build
@@ -109,40 +106,20 @@ redis-server
 
 ## Project Structure
 ```
-distributed-rate-limiter/
 ├── cmd/
-│   ├── server/              # gRPC server entrypoint
-│   └── client/              # Test client application
+│   ├── server/              # gRPC server
+│   ├── client/              # Test client
+│   └── loadtest/            # Load test that checks the limit
 ├── internal/
-│   ├── ratelimiter/         # Core rate limiting logic
-│   │   ├── limiter.go       # Token bucket implementation
-│   │   ├── manager.go       # Multi-client coordination
-│   │   ├── redis_manager.go # Redis-backed manager
-│   │   └── config.go        # Configuration structures
-│   ├── storage/
-│   │   └── redis.go         # Redis storage layer
-│   └── metrics/
-│       └── metrics.go       # Prometheus metrics
-├── proto/
-│   └── ratelimiter.proto    # gRPC service definition
-├── kubernetes/              # Kubernetes manifests
-│   ├── deployment.yaml
-│   ├── service.yaml
-│   ├── hpa.yaml
-│   └── configmap.yaml
-├── monitoring/
-│   ├── prometheus.yml       # Prometheus configuration
-│   └── grafana/             # Grafana dashboards
-├── scripts/
-│   ├── load-tests/          # Load testing scripts
-│   └── k8s-deploy.sh        # Kubernetes deployment script
-├── config/
-│   └── config.yaml          # Application configuration
-├── Dockerfile               # Container image definition
-├── docker-compose.yml       # Multi-service orchestration
-├── Makefile                 # Build automation
-├── PERFORMANCE.md           # Detailed benchmark results
-└── KUBERNETES.md            # Kubernetes deployment guide
+│   ├── ratelimiter/         # Token bucket, in-memory and Redis managers, config
+│   ├── storage/             # Redis storage
+│   └── metrics/             # Prometheus metrics
+├── proto/                   # gRPC service definition
+├── config/config.yaml       # Application configuration
+├── k8s/                     # Kubernetes manifests and guide
+├── monitoring/              # Prometheus and Grafana configuration
+├── scripts/                 # Load tests and Kubernetes deployment
+└── results/                 # Raw load test output
 ```
 
 ## API Documentation
@@ -177,6 +154,9 @@ Check if a request should be allowed based on rate limits.
 }
 ```
 
+`tokens_requested` defaults to 1. A request for more tokens than the bucket can hold fails with
+`INVALID_ARGUMENT`, because it could never be allowed.
+
 ### GetStatus
 
 Retrieve current rate limit status for a client.
@@ -194,9 +174,11 @@ Retrieve current rate limit status for a client.
   "remaining_tokens": 95,
   "capacity": 100,
   "refill_rate": 1.67,
-  "next_refill_ms": 0
+  "next_refill_ms": 240
 }
 ```
+
+`next_refill_ms` is the time until the next whole token, or 0 if the bucket is full.
 
 ## Configuration
 
@@ -205,6 +187,7 @@ Edit `config/config.yaml`:
 server:
   port: 50051
   host: "0.0.0.0"
+  metrics_port: 8080
 
 ratelimiter:
   default_capacity: 100      # Maximum tokens in bucket
@@ -215,6 +198,9 @@ redis:
   host: "localhost"
   port: 6379
 ```
+
+The server refuses to start if a key is unknown or a value is invalid. These environment variables
+override the file: `REDIS_HOST`, `REDIS_PORT`, `REDIS_ENABLED`, `SERVER_PORT` and `METRICS_PORT`.
 
 ## Development
 
@@ -230,6 +216,8 @@ make test-coverage
 make load-test-light
 make load-test-medium
 make load-test-heavy
+make load-test-stress
+make load-test-hot
 ```
 
 ### Building
@@ -273,7 +261,7 @@ kubectl logs -n ratelimiter -l app=ratelimiter
 kubectl port-forward -n ratelimiter svc/ratelimiter-service 50051:50051
 ```
 
-See [KUBERNETES.md](KUBERNETES.md) for comprehensive deployment guide.
+See the [Kubernetes guide](k8s/Kubernetes.md) for details.
 
 ## Monitoring
 
@@ -281,21 +269,20 @@ See [KUBERNETES.md](KUBERNETES.md) for comprehensive deployment guide.
 
 Available at `http://localhost:8080/metrics`:
 
-- `rate_limiter_request_total` - Total requests by client and outcome
+- `rate_limiter_request_total` - Total requests by outcome
 - `rate_limiter_hits_total` - Total rate limit denials
 - `rate_limiter_active_clients` - Number of active clients
-- `rate_limiter_token_bucket_size` - Current token levels per client
+- `rate_limiter_token_bucket_size` - Distribution of remaining tokens
 - `rate_limiter_request_duration_seconds` - Request latency histogram
 - `rate_limiter_redis_up` - 1 if limits are shared through Redis, 0 if this instance has fallen back to in-memory limits
 
 ### Grafana Dashboards
 
 Pre-configured dashboards showing:
-- Request throughput (requests/second)
-- Rate limit hit rate
-- Token bucket levels over time
-- Request latency (p50, p95, p99)
+- Requests per second, by outcome
+- Total rate limit hits
 - Active client count
+- Request latency (p95)
 
 ## Load Testing
 ```bash
@@ -308,11 +295,18 @@ Pre-configured dashboards showing:
 # Heavy load: 3,000 req/s
 ./scripts/load-tests/heavy-load.sh
 
-# Run complete benchmark suite
-./scripts/run-all-tests.sh
+# Stress test: 15,000 req/s
+./scripts/load-tests/stress-test.sh
+
+# Hot client: 15,000 req/s from a single client
+./scripts/load-tests/hot-client.sh
+
+# Run all of them
+./scripts/run.sh
 ```
 
-Results are saved to `results/benchmark_<timestamp>.txt`
+`run.sh` saves its output to `results/benchmark-results-<timestamp>.txt`. Each test fails if more
+requests were allowed than the limit permits.
 
 ## How It Works
 
@@ -334,12 +328,13 @@ When tokens reach zero, requests are denied until tokens refill.
 Multiple rate limiter instances share state via Redis:
 
 1. Request arrives at any instance
-2. Instance fetches current token count from Redis
-3. If tokens available, decrements count and allows request
-4. If no tokens, request is denied
-5. Tokens refill automatically based on elapsed time
+2. The instance runs a Lua script in Redis, which executes atomically
+3. The script refills the bucket for the time elapsed on the Redis clock
+4. If enough tokens are available, it takes them and the request is allowed
+5. Otherwise the request is denied, with the time to wait before retrying
 
-This ensures consistent rate limiting across all instances.
+Because no other request can run between these steps, concurrent requests cannot spend the same
+token twice, whichever instance they reach.
 
 ## Production Considerations
 
@@ -348,7 +343,7 @@ This ensures consistent rate limiting across all instances.
 - Deploy multiple rate limiter instances
 - Use Redis Cluster for distributed state
 - Configure health checks and readiness probes
-- Implement circuit breakers for Redis failures
+- Persist Redis data: if Redis restarts empty, every client gets a full bucket again
 
 ### Security
 
@@ -362,7 +357,7 @@ This ensures consistent rate limiting across all instances.
 - Horizontal: Add more rate limiter instances
 - Vertical: Increase Redis resources
 - Auto-scaling: Use Kubernetes HPA based on CPU/memory
-- Expected: Linear scaling to 15,000+ req/s with proper infrastructure
+- All instances share one Redis, which eventually limits throughput
 
 ## Troubleshooting
 
@@ -411,4 +406,4 @@ Built using:
 
 ---
 
-Built as part of a systems engineering learning project demonstrating distributed systems, high-performance computing, and production engineering principles.
+Built as part of a systems engineering learning project about distributed systems.

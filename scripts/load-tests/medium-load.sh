@@ -1,20 +1,8 @@
 #!/bin/bash
+# 2,000 req/s spread over 50 clients.
+# Extra arguments go to the load tester, such as -servers host1:50051,host2:50051
+set -euo pipefail
+cd "$(dirname "$0")/../.."
 
-echo "Medium-Load Test: 2000 requests/sec"
-echo "Duration: 20 seconds"
-echo "Total: 40,000 requests"
-echo ""
-
-ghz --insecure \
-    --proto proto/ratelimiter.proto \
-    --call ratelimiter.RateLimiter/CheckLimit \
-    -d '{"client_id": "load-test-{{.RequestNumber}}", "tokens_requested": 1}' \
-    -c 50 \
-    --rps 2000 \
-    --duration 60s \
-    localhost:50051
-
-echo ""
-echo "Medium-Load Test Completed"
-
-chmod +x scripts/load-tests/medium-load.sh
+echo "Medium load"
+exec go run ./cmd/loadtest -rps 2000 -concurrency 50 "$@"

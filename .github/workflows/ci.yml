@@ -1,0 +1,67 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - run: go vet ./...
+      - run: go build ./...
+      - run: go test -race ./...
+
+  # Three servers sharing one real Redis must not allow more than the limit.
+  limit:
+    runs-on: ubuntu-latest
+    services:
+      redis:
+        image: redis:7-alpine
+        ports: ["6379:6379"]
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 2s
+          --health-retries 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: Start three servers
+        run: |
+          go build -o server ./cmd/server
+          for i in 0 1 2; do
+            SERVER_PORT=$((50051 + i)) METRICS_PORT=$((8080 + i)) ./server > "server$i.log" 2>&1 &
+          done
+          for i in 0 1 2; do
+            curl --silent --fail --retry 20 --retry-delay 1 --retry-connrefused "localhost:$((8080 + i))/health"
+          done
+      - name: One client
+        run: ./scripts/load-tests/hot-client.sh -duration 10s -servers localhost:50051,localhost:50052,localhost:50053
+      - name: Many clients
+        run: ./scripts/load-tests/heavy-load.sh -duration 10s -servers localhost:50051,localhost:50052,localhost:50053
+      - name: Servers used Redis throughout
+        run: |
+          for i in 0 1 2; do
+            curl --silent --fail "localhost:$((8080 + i))/metrics" | grep '^rate_limiter_redis_up 1$'
+          done
+          ! grep 'Redis unavailable' server?.log
+      - name: Server logs
+        if: failure()
+        run: tail -n 30 server?.log
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: docker build .
+      - run: docker compose config --quiet
