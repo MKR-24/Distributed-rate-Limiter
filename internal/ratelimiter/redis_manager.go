@@ -1,56 +1,67 @@
 package ratelimiter
 
 import (
-	"fmt"
-	"time"
 	"log"
 	"sync"
+	"time"
+
+	"github.com/MKR-24/distributed-rate-limiter/internal/metrics"
 	"github.com/MKR-24/distributed-rate-limiter/internal/storage"
 )
 
-//Manager manages rate limiters with Redis Backend
+// How often to check whether an unavailable Redis is back.
+const redisProbeInterval = time.Second
+
+// RedisManager manages rate limiters with Redis Backend.
+//
+// While Redis is unavailable it enforces in-memory limits instead. Those are per
+// instance, so N instances together may allow up to N times the configured limit
+// until Redis returns.
 type RedisManager struct {
-	storage      *storage.RedisStorage
-	config 	     *Config
-	localCache   sync.Map //Reduce Redis calls by caching token buckets locally
-	ttl		     time.Duration
+	storage *storage.RedisStorage
+	config  *Config
+	ttl     time.Duration
+
+	mu       sync.RWMutex
+	degraded bool
+	fallback *Manager
+
+	stop     chan struct{}
+	stopOnce sync.Once
+	wg       sync.WaitGroup
 }
 
-func NewRedisManager(config *Config, redisAddr string, redisPassword string, redisDB int) (*RedisManager, error) {
-	redisStorage, err := storage.NewRedisStorage(redisAddr, redisPassword, redisDB)
-	if err != nil {
-		return nil, fmt.Errorf("failed to create Redis storage: %w", err)
+// NewRedisManager creates a manager for the Redis server at redisAddr. If Redis is
+// unavailable, the manager starts on in-memory limits and switches once it is back.
+func NewRedisManager(config *Config, redisAddr string, redisPassword string, redisDB int) *RedisManager {
+	rm := &RedisManager{
+		storage:  storage.NewRedisStorage(redisAddr, redisPassword, redisDB),
+		config:   config,
+		ttl:      10 * time.Minute, //Cache TTL
+		fallback: NewManager(config),
+		stop:     make(chan struct{}),
 	}
 
-	log.Printf("Connected to Redis at %s", redisAddr)
+	if err := rm.storage.Ping(); err != nil {
+		rm.degrade(err)
+	} else {
+		metrics.RedisUp.Set(1)
+		log.Printf("Connected to Redis at %s", redisAddr)
+	}
 
-	return &RedisManager{
-		storage:    redisStorage,
-		config:     config,
-		ttl:        10 * time.Minute, //Cache TTL
-	}, nil
+	return rm
 }
 
 func (rm *RedisManager) CheckLimit(clientID string, tokensRequested int32) (bool, int32, int64) {
 	if tokensRequested <= 0 {
 		tokensRequested = 1
 	}
-	tokens, lastRefill, err := rm.storage.GetTokenBucket(clientID, rm.config.Capacity, rm.config.RefillRate)
-	if err != nil {
-		log.Printf("Error retrieving token bucket for client %s: %v", clientID, err)
-		return true, rm.config.Capacity, 0
+
+	allowed, tokens, ok := rm.takeTokens(clientID, tokensRequested)
+	if !ok {
+		return rm.fallbackManager().CheckLimit(clientID, tokensRequested)
 	}
-
-	now := time.Now().UnixMilli()
-	elapsed := float64(now - lastRefill)/1000.0
-	tokensToAdd := elapsed * rm.config.RefillRate
-	tokens=minFloat(tokens + tokensToAdd, float64(rm.config.Capacity))
-
-	if tokens >= float64(tokensRequested) {
-		tokens -= float64(tokensRequested)
-		err = rm.storage.UpdateTokenBucket(clientID, tokens, now, rm.ttl); if err!= nil {
-			log.Printf("Error updating token bucket for client %s: %v", clientID, err)
-		}
+	if allowed {
 		return true, int32(tokens), 0
 	}
 
@@ -60,21 +71,39 @@ func (rm *RedisManager) CheckLimit(clientID string, tokensRequested int32) (bool
 	return false, int32(tokens), retryAfterMs
 }
 
-func (rm *RedisManager) GetStatus(clientID string) (int32, int32, float64){
-	tokens, lastRefill, err := rm.storage.GetTokenBucket(clientID, rm.config.Capacity, rm.config.RefillRate)
-	if err != nil {
-		log.Printf("Error retrieving token bucket status for client %s: %v", clientID, err)
-		return rm.config.Capacity, rm.config.Capacity, rm.config.RefillRate
+func (rm *RedisManager) GetStatus(clientID string) (int32, int32, float64) {
+	_, tokens, ok := rm.takeTokens(clientID, 0)
+	if !ok {
+		return rm.fallbackManager().GetStatus(clientID)
 	}
-	now := time.Now().UnixMilli()
-	elapsed := float64(now - lastRefill)/1000.0
-	tokensToAdd := elapsed * rm.config.RefillRate
-	tokens=minFloat(tokens + tokensToAdd, float64(rm.config.Capacity))
-
 	return int32(tokens), rm.config.Capacity, rm.config.RefillRate
 }
 
+// takeTokens takes tokens in Redis. ok is false if Redis could not decide and the
+// caller must use the in-memory limits.
+func (rm *RedisManager) takeTokens(clientID string, tokensRequested int32) (allowed bool, tokens float64, ok bool) {
+	if rm.Degraded() {
+		return false, 0, false
+	}
+
+	allowed, tokens, err := rm.storage.TakeTokens(clientID, rm.config.Capacity, rm.config.RefillRate, tokensRequested, rm.ttl)
+	if err != nil {
+		metrics.RedisOperationsTotal.WithLabelValues("take_tokens", "error").Inc()
+		if storage.IsUnavailable(err) {
+			rm.degrade(err)
+		} else {
+			log.Printf("Redis error for client %s, using in-memory limit: %v", clientID, err)
+		}
+		return false, 0, false
+	}
+	metrics.RedisOperationsTotal.WithLabelValues("take_tokens", "success").Inc()
+	return allowed, tokens, true
+}
+
 func (rm *RedisManager) GetClientCount() int {
+	if rm.Degraded() {
+		return rm.fallbackManager().GetClientCount()
+	}
 	count, err := rm.storage.GetClientCount()
 	if err != nil {
 		log.Printf("Error retrieving client count: %v", err)
@@ -83,13 +112,73 @@ func (rm *RedisManager) GetClientCount() int {
 	return count
 }
 
-func (rm *RedisManager) Close() error{
-	return rm.storage.Close()
+// Degraded reports whether Redis is unavailable and in-memory limits are in use.
+func (rm *RedisManager) Degraded() bool {
+	rm.mu.RLock()
+	defer rm.mu.RUnlock()
+	return rm.degraded
 }
 
-func minFloat(a, b float64) float64 {
-	if a < b {
-		return a
+func (rm *RedisManager) fallbackManager() *Manager {
+	rm.mu.RLock()
+	defer rm.mu.RUnlock()
+	return rm.fallback
+}
+
+// degrade switches to in-memory limits and starts probing for Redis to return.
+func (rm *RedisManager) degrade(cause error) {
+	rm.mu.Lock()
+	defer rm.mu.Unlock()
+
+	select {
+	case <-rm.stop:
+		return
+	default:
 	}
-	return b
+	if rm.degraded {
+		return
+	}
+
+	rm.degraded = true
+	metrics.RedisUp.Set(0)
+	log.Printf("Redis unavailable, using in-memory limits until it returns: %v", cause)
+
+	rm.wg.Add(1)
+	go rm.waitForRedis()
+}
+
+// waitForRedis switches back to Redis once it answers. The in-memory buckets are kept, so
+// a flapping Redis does not hand out a full bucket on every outage.
+func (rm *RedisManager) waitForRedis() {
+	defer rm.wg.Done()
+
+	ticker := time.NewTicker(redisProbeInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-rm.stop:
+			return
+		case <-ticker.C:
+		}
+		if rm.storage.Ping() != nil {
+			continue
+		}
+
+		rm.mu.Lock()
+		rm.degraded = false
+		metrics.RedisUp.Set(1)
+		rm.mu.Unlock()
+		log.Println("Redis is back, using shared limits again")
+		return
+	}
+}
+
+func (rm *RedisManager) Close() error {
+	rm.stopOnce.Do(func() {
+		rm.mu.Lock()
+		close(rm.stop)
+		rm.mu.Unlock()
+	})
+	rm.wg.Wait()
+	return rm.storage.Close()
 }

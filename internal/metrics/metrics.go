@@ -48,6 +48,14 @@ var (
 	},
 	[]string{"method"},
 	)
+	// Whether limits are currently shared through Redis
+	RedisUp = promauto.NewGauge(
+	prometheus.GaugeOpts{
+		Name: "rate_limiter_redis_up",
+		Help: "1 if limits are enforced through Redis, 0 if this instance is using in-memory limits because Redis is unavailable",
+	},
+	)
+
 	// Redis operations
 	RedisOperationsTotal = promauto.NewCounterVec(
 	prometheus.CounterOpts{

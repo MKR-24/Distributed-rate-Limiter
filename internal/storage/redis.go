@@ -2,6 +2,7 @@ package storage
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strconv"
 	"time"
@@ -15,81 +16,96 @@ type RedisStorage struct {
 	ctx   context.Context
 }
 
-type TokenBucketState struct {
-	Tokens float64
-	LastRefill int64
-}
-
-//NewRedisStorage creates a new RedisStorage instance
-func NewRedisStorage(addr string, password string, db int) (*RedisStorage, error) {
+//NewRedisStorage creates a new RedisStorage instance. It does not connect: use Ping
+//to find out whether Redis is reachable.
+func NewRedisStorage(addr string, password string, db int) *RedisStorage {
 	client := redis.NewClient(&redis.Options{
 		Addr: addr,
 		Password: password,
 		DB: db,
-		DialTimeout: 5 * time.Second,
-		ReadTimeout: 3 * time.Second,
-		WriteTimeout: 3 * time.Second,
+		// Fail fast: callers fall back to in-memory limits when Redis does not answer.
+		DialTimeout: time.Second,
+		DialerRetries: 1,
+		ReadTimeout: 500 * time.Millisecond,
+		WriteTimeout: 500 * time.Millisecond,
+		// Taking tokens is not idempotent, so a timed-out call must not be repeated.
+		MaxRetries: -1,
 		PoolSize: 10,
 		MinIdleConns: 5,
 	})
 
-	ctx := context.Background()
-
-	// Test connection
-	if err := client.Ping(ctx).Err(); err != nil {
-		return nil, fmt.Errorf("failed to connect to Redis: %w", err)
-	}
-
 	return &RedisStorage{
 		client: client,
-		ctx: ctx,
-	}, nil
+		ctx: context.Background(),
+	}
 }
 
-func (r *RedisStorage) GetTokenBucket(clientID string, capacity int32, refillRate float64) (float64, int64, error) {
+// takeTokensScript refills a bucket and takes tokens from it in one atomic step,
+// so concurrent requests cannot spend the same tokens twice. It uses the Redis
+// clock, so all instances agree on elapsed time.
+//
+// KEYS[1] bucket key
+// ARGV    capacity, refill rate (tokens/sec), tokens requested, TTL (ms)
+//
+// Requesting 0 tokens reads the bucket without changing it. The balance is
+// returned as a string because Redis truncates Lua numbers to integers.
+var takeTokensScript = redis.NewScript(`
+local capacity = tonumber(ARGV[1])
+local rate = tonumber(ARGV[2])
+local requested = tonumber(ARGV[3])
+
+local t = redis.call('TIME')
+local now = t[1] * 1000 + math.floor(t[2] / 1000)
+
+local state = redis.call('HMGET', KEYS[1], 'tokens', 'last_refill')
+local tokens = tonumber(state[1] or '') or capacity
+local last = tonumber(state[2] or '') or now
+
+local elapsed = math.max(0, now - last) / 1000
+tokens = math.min(capacity, tokens + elapsed * rate)
+
+local allowed = 0
+if tokens >= requested then
+	allowed = 1
+	if requested > 0 then
+		tokens = tokens - requested
+		redis.call('HSET', KEYS[1], 'tokens', string.format('%.6f', tokens), 'last_refill', string.format('%.0f', now))
+		redis.call('PEXPIRE', KEYS[1], ARGV[4])
+	end
+end
+return {allowed, string.format('%.6f', tokens)}
+`)
+
+// TakeTokens atomically refills the client's bucket and takes the requested tokens
+// if enough are available. It returns whether they were taken and the balance.
+func (r *RedisStorage) TakeTokens(clientID string, capacity int32, refillRate float64, requested int32, ttl time.Duration) (bool, float64, error) {
 	key := fmt.Sprintf("ratelimit:%s", clientID)
 
-	result, err := r.client.HGetAll(r.ctx, key).Result()
+	result, err := takeTokensScript.Run(r.ctx, r.client, []string{key},
+		capacity, refillRate, requested, ttl.Milliseconds()).Slice()
 	if err != nil {
-		return 0, 0, fmt.Errorf("failed to get token bucket from Redis: %w", err)
+		return false, 0, fmt.Errorf("failed to take tokens in Redis: %w", err)
 	}
-
-	// If no data exists, initialize with full capacity
-	if len(result) == 0 {
-		return float64(capacity), time.Now().UnixMilli(), nil
+	if len(result) != 2 {
+		return false, 0, fmt.Errorf("unexpected token script result: %v", result)
 	}
-
-	// Parse tokens
-	tokens, err := strconv.ParseFloat(result["tokens"], 64)
+	allowed, okAllowed := result[0].(int64)
+	balance, okBalance := result[1].(string)
+	if !okAllowed || !okBalance {
+		return false, 0, fmt.Errorf("unexpected token script result: %v", result)
+	}
+	tokens, err := strconv.ParseFloat(balance, 64)
 	if err != nil {
-		return float64(capacity), time.Now().UnixMilli(), nil
+		return false, 0, fmt.Errorf("failed to parse token balance: %w", err)
 	}
-
-	// Parse last_refill
-	lastRefill, err := strconv.ParseInt(result["last_refill"], 10, 64)
-	if err != nil {
-		return tokens, time.Now().UnixMilli(), nil
-	}
-
-	return tokens, lastRefill, nil
+	return allowed == 1, tokens, nil
 }
 
-// UpdateTokenBucket updates the token bucket in Redis
-func (r *RedisStorage) UpdateTokenBucket(clientID string, tokens float64, lastRefill int64, ttl time.Duration) error {
-	key := fmt.Sprintf("ratelimit:%s", clientID)
-
-	// Use a pipeline for atomicity
-	pipe:=r.client.Pipeline()
-	pipe.HSet(r.ctx,key, "tokens",tokens)
-	pipe.HSet(r.ctx,key, "last_refill",lastRefill)
-	pipe.Expire(r.ctx,key, ttl)
-
-	_, err := pipe.Exec(r.ctx)
-	if err != nil {
-		return fmt.Errorf("failed to update token bucket in Redis: %w", err)
-	}
-
-	return nil
+// IsUnavailable reports whether err means Redis could not be reached, as opposed to
+// Redis answering with an error or the local connection pool being busy.
+func IsUnavailable(err error) bool {
+	var reply redis.Error
+	return err != nil && !errors.As(err, &reply) && !errors.Is(err, redis.ErrPoolTimeout)
 }
 
 //DeleteTokenBucket deletes the token bucket from Redis
@@ -108,11 +124,20 @@ func (r *RedisStorage) Ping() error {
 	return r.client.Ping(r.ctx).Err()
 }
 
-//GetClientCount returns number of clients stored in Redis
+//GetClientCount returns the approximate number of clients stored in Redis. It uses
+//SCAN because KEYS blocks Redis, and every rate limit check, while it runs.
 func (r *RedisStorage) GetClientCount() (int, error){
-	keys, err := r.client.Keys(r.ctx, "ratelimit:*").Result()
-	if err != nil {
-		return 0, fmt.Errorf("failed to get client count from Redis: %w", err)
+	count := 0
+	var cursor uint64
+	for {
+		keys, next, err := r.client.Scan(r.ctx, cursor, "ratelimit:*", 1000).Result()
+		if err != nil {
+			return 0, fmt.Errorf("failed to get client count from Redis: %w", err)
+		}
+		count += len(keys)
+		if next == 0 {
+			return count, nil
+		}
+		cursor = next
 	}
-	return len(keys), nil
 }
