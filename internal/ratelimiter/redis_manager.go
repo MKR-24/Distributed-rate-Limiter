@@ -10,7 +10,7 @@ import (
 	"github.com/MKR-24/distributed-rate-limiter/internal/storage"
 )
 
-// How often to check whether an unavailable Redis is back.
+// How often to check whether Redis is available.
 const redisProbeInterval = time.Second
 
 // RedisManager manages rate limiters with Redis Backend.
@@ -49,6 +49,9 @@ func NewRedisManager(config *Config, redisAddr string, redisPassword string, red
 		metrics.RedisUp.Set(1)
 		log.Printf("Connected to Redis at %s", redisAddr)
 	}
+
+	rm.wg.Add(1)
+	go rm.monitorRedis()
 
 	return rm
 }
@@ -128,31 +131,36 @@ func (rm *RedisManager) Degraded() bool {
 	return rm.degraded
 }
 
-// degrade switches to in-memory limits and starts probing for Redis to return.
+// degrade switches to in-memory limits until monitorRedis finds Redis available.
 func (rm *RedisManager) degrade(cause error) {
 	rm.mu.Lock()
 	defer rm.mu.Unlock()
 
-	select {
-	case <-rm.stop:
-		return
-	default:
-	}
 	if rm.degraded {
 		return
 	}
-
 	rm.degraded = true
 	metrics.RedisUp.Set(0)
 	log.Printf("Redis unavailable, using in-memory limits until it returns: %v", cause)
-
-	rm.wg.Add(1)
-	go rm.waitForRedis()
 }
 
-// waitForRedis switches back to Redis once it answers. The in-memory buckets are kept, so
-// a flapping Redis does not hand out a full bucket on every outage.
-func (rm *RedisManager) waitForRedis() {
+// restore switches back to Redis. The in-memory buckets are kept, so a flapping Redis
+// does not hand out a full bucket on every outage.
+func (rm *RedisManager) restore() {
+	rm.mu.Lock()
+	defer rm.mu.Unlock()
+
+	if !rm.degraded {
+		return
+	}
+	rm.degraded = false
+	metrics.RedisUp.Set(1)
+	log.Println("Redis is back, using shared limits again")
+}
+
+// monitorRedis checks Redis regularly, so that an outage is noticed without waiting
+// for a request to fail, and so that its end is noticed at all.
+func (rm *RedisManager) monitorRedis() {
 	defer rm.wg.Done()
 
 	ticker := time.NewTicker(redisProbeInterval)
@@ -163,25 +171,17 @@ func (rm *RedisManager) waitForRedis() {
 			return
 		case <-ticker.C:
 		}
-		if rm.storage.Ping() != nil {
-			continue
-		}
 
-		rm.mu.Lock()
-		rm.degraded = false
-		metrics.RedisUp.Set(1)
-		rm.mu.Unlock()
-		log.Println("Redis is back, using shared limits again")
-		return
+		if err := rm.storage.Ping(); err == nil {
+			rm.restore()
+		} else if storage.IsUnavailable(err) {
+			rm.degrade(err)
+		}
 	}
 }
 
 func (rm *RedisManager) Close() error {
-	rm.stopOnce.Do(func() {
-		rm.mu.Lock()
-		close(rm.stop)
-		rm.mu.Unlock()
-	})
+	rm.stopOnce.Do(func() { close(rm.stop) })
 	rm.wg.Wait()
 	rm.fallback.Close()
 	return rm.storage.Close()

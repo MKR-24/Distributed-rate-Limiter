@@ -206,10 +206,11 @@ Key metrics:
 ### Grafana Dashboards
 
 Import the dashboard from `monitoring/grafana/provisioning/dashboards/` to visualize:
-- Requests per second, by outcome
+- Requests per second, allowed and denied
 - Total rate limit hits
 - Active client count
-- Request latency (p95)
+- Average tokens left in the bucket
+- Request latency (p50, p95, p99)
 
 ## Production Considerations
 

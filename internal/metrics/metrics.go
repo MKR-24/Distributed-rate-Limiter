@@ -44,7 +44,8 @@ var (
 	prometheus.HistogramOpts{
 		Name: "rate_limiter_request_duration_seconds",
 		Help: "Duration of request processing in seconds",
-		Buckets: prometheus.DefBuckets,
+		// Most requests take well under 5 ms, the smallest of the default buckets.
+		Buckets: []float64{.00005, .0001, .00025, .0005, .001, .0025, .005, .01, .025, .05, .1, .25, .5, 1, 2.5},
 	},
 	[]string{"method"},
 	)

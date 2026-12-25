@@ -279,10 +279,11 @@ Available at `http://localhost:8080/metrics`:
 ### Grafana Dashboards
 
 Pre-configured dashboards showing:
-- Requests per second, by outcome
+- Requests per second, allowed and denied
 - Total rate limit hits
 - Active client count
-- Request latency (p95)
+- Average tokens left in the bucket
+- Request latency (p50, p95, p99)
 
 ## Load Testing
 ```bash
