@@ -2,6 +2,7 @@ package ratelimiter
 
 import (
 	"log"
+	"math"
 	"sync"
 	"time"
 
@@ -18,13 +19,13 @@ const redisProbeInterval = time.Second
 // instance, so N instances together may allow up to N times the configured limit
 // until Redis returns.
 type RedisManager struct {
-	storage *storage.RedisStorage
-	config  *Config
-	ttl     time.Duration
+	storage  *storage.RedisStorage
+	config   *Config
+	ttl      time.Duration
+	fallback *Manager
 
 	mu       sync.RWMutex
 	degraded bool
-	fallback *Manager
 
 	stop     chan struct{}
 	stopOnce sync.Once
@@ -37,7 +38,7 @@ func NewRedisManager(config *Config, redisAddr string, redisPassword string, red
 	rm := &RedisManager{
 		storage:  storage.NewRedisStorage(redisAddr, redisPassword, redisDB),
 		config:   config,
-		ttl:      10 * time.Minute, //Cache TTL
+		ttl:      bucketTTL(config),
 		fallback: NewManager(config),
 		stop:     make(chan struct{}),
 	}
@@ -52,6 +53,17 @@ func NewRedisManager(config *Config, redisAddr string, redisPassword string, red
 	return rm
 }
 
+// bucketTTL returns how long Redis keeps an idle bucket. It must outlast a full
+// refill, because an expired bucket comes back full.
+func bucketTTL(config *Config) time.Duration {
+	const minTTL, maxTTL = 10 * time.Minute, 10 * 365 * 24 * time.Hour
+	refillSeconds := math.Ceil(float64(config.Capacity) / config.RefillRate)
+	if refillSeconds >= maxTTL.Seconds() {
+		return maxTTL
+	}
+	return max(minTTL, time.Duration(refillSeconds)*time.Second)
+}
+
 func (rm *RedisManager) CheckLimit(clientID string, tokensRequested int32) (bool, int32, int64) {
 	if tokensRequested <= 0 {
 		tokensRequested = 1
@@ -59,24 +71,21 @@ func (rm *RedisManager) CheckLimit(clientID string, tokensRequested int32) (bool
 
 	allowed, tokens, ok := rm.takeTokens(clientID, tokensRequested)
 	if !ok {
-		return rm.fallbackManager().CheckLimit(clientID, tokensRequested)
+		return rm.fallback.CheckLimit(clientID, tokensRequested)
 	}
 	if allowed {
 		return true, int32(tokens), 0
 	}
 
-	tokensNeeded := float64(tokensRequested) - tokens
-	retryAfterSeconds := tokensNeeded / rm.config.RefillRate
-	retryAfterMs := int64(retryAfterSeconds * 1000)
-	return false, int32(tokens), retryAfterMs
+	return false, int32(tokens), refillMs(float64(tokensRequested)-tokens, rm.config.RefillRate)
 }
 
-func (rm *RedisManager) GetStatus(clientID string) (int32, int32, float64) {
+func (rm *RedisManager) GetStatus(clientID string) (int32, int32, float64, int64) {
 	_, tokens, ok := rm.takeTokens(clientID, 0)
 	if !ok {
-		return rm.fallbackManager().GetStatus(clientID)
+		return rm.fallback.GetStatus(clientID)
 	}
-	return int32(tokens), rm.config.Capacity, rm.config.RefillRate
+	return int32(tokens), rm.config.Capacity, rm.config.RefillRate, nextTokenMs(tokens, rm.config.Capacity, rm.config.RefillRate)
 }
 
 // takeTokens takes tokens in Redis. ok is false if Redis could not decide and the
@@ -102,7 +111,7 @@ func (rm *RedisManager) takeTokens(clientID string, tokensRequested int32) (allo
 
 func (rm *RedisManager) GetClientCount() int {
 	if rm.Degraded() {
-		return rm.fallbackManager().GetClientCount()
+		return rm.fallback.GetClientCount()
 	}
 	count, err := rm.storage.GetClientCount()
 	if err != nil {
@@ -117,12 +126,6 @@ func (rm *RedisManager) Degraded() bool {
 	rm.mu.RLock()
 	defer rm.mu.RUnlock()
 	return rm.degraded
-}
-
-func (rm *RedisManager) fallbackManager() *Manager {
-	rm.mu.RLock()
-	defer rm.mu.RUnlock()
-	return rm.fallback
 }
 
 // degrade switches to in-memory limits and starts probing for Redis to return.
@@ -180,5 +183,6 @@ func (rm *RedisManager) Close() error {
 		rm.mu.Unlock()
 	})
 	rm.wg.Wait()
+	rm.fallback.Close()
 	return rm.storage.Close()
 }
