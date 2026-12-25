@@ -98,7 +98,17 @@ func (rm *RedisManager) takeTokens(clientID string, tokensRequested int32) (allo
 		return false, 0, false
 	}
 
-	allowed, tokens, err := rm.storage.TakeTokens(clientID, rm.config.Capacity, rm.config.RefillRate, tokensRequested, rm.ttl)
+	take := func() (bool, float64, error) {
+		return rm.storage.TakeTokens(clientID, rm.config.Capacity, rm.config.RefillRate, tokensRequested, rm.ttl)
+	}
+	allowed, tokens, err := take()
+	if storage.IsConnectionLost(err) && !rm.Degraded() {
+		// Often just one lost connection, so try again before giving up on Redis. If
+		// the first attempt did take tokens, the client pays twice, which is better
+		// than letting all clients exceed their limit. A timeout is not
+		// retried, because that would double the wait when Redis hangs.
+		allowed, tokens, err = take()
+	}
 	if err != nil {
 		metrics.RedisOperationsTotal.WithLabelValues("take_tokens", "error").Inc()
 		if storage.IsUnavailable(err) {
@@ -172,7 +182,11 @@ func (rm *RedisManager) monitorRedis() {
 		case <-ticker.C:
 		}
 
-		if err := rm.storage.Ping(); err == nil {
+		err := rm.storage.Ping()
+		if storage.IsConnectionLost(err) && !rm.Degraded() {
+			err = rm.storage.Ping() // one lost connection is not an outage
+		}
+		if err == nil {
 			rm.restore()
 		} else if storage.IsUnavailable(err) {
 			rm.degrade(err)

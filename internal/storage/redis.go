@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"strconv"
 	"time"
 
@@ -61,7 +62,15 @@ local state = redis.call('HMGET', KEYS[1], 'tokens', 'last_refill')
 local tokens = tonumber(state[1] or '') or capacity
 local last = tonumber(state[2] or '') or now
 
-local elapsed = math.max(0, now - last) / 1000
+if now < last then
+	-- The clock was set back. Refill from now on, not once it has caught up.
+	last = now
+	if requested > 0 then
+		redis.call('HSET', KEYS[1], 'last_refill', string.format('%.0f', now))
+	end
+end
+
+local elapsed = (now - last) / 1000
 tokens = math.min(capacity, tokens + elapsed * rate)
 
 local allowed = 0
@@ -106,6 +115,13 @@ func (r *RedisStorage) TakeTokens(clientID string, capacity int32, refillRate fl
 func IsUnavailable(err error) bool {
 	var reply redis.Error
 	return err != nil && !errors.As(err, &reply) && !errors.Is(err, redis.ErrPoolTimeout)
+}
+
+// IsConnectionLost reports whether err means Redis could not be reached, but not
+// because it was too slow to answer. A new connection may work right away.
+func IsConnectionLost(err error) bool {
+	var netErr net.Error
+	return IsUnavailable(err) && !(errors.As(err, &netErr) && netErr.Timeout())
 }
 
 //DeleteTokenBucket deletes the token bucket from Redis

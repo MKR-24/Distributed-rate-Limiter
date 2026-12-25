@@ -337,6 +337,9 @@ Multiple rate limiter instances share state via Redis:
 Because no other request can run between these steps, concurrent requests cannot spend the same
 token twice, whichever instance they reach.
 
+Refills depend on the Redis clock. If it jumps forward, buckets refill by the length of the jump, but
+never above their capacity.
+
 ## Production Considerations
 
 ### High Availability
