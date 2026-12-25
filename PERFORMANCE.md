@@ -60,5 +60,9 @@ make load-test-all     # saves the output in results/
 ./scripts/run.sh -servers localhost:50051,localhost:50052,localhost:50053
 ```
 
+The servers refill buckets by the Redis clock. If that clock jumps forward during a test, which can
+happen under WSL2, clients get a few extra tokens. The load tester watches the clock of its own
+machine and reports such a run as inconclusive instead of passed.
+
 The hot-client test is the most demanding check of the limit, because every request competes for
 the same bucket.

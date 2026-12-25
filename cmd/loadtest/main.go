@@ -62,6 +62,7 @@ func main() {
 
 	total := int(float64(*rps) * duration.Seconds())
 	results := make([]result, *concurrency)
+	stopWatching := watchClock()
 	var next atomic.Int64
 	var wg sync.WaitGroup
 	start := time.Now()
@@ -78,7 +79,7 @@ func main() {
 
 				// Move to the next server once per round of clients, so that every
 				// client reaches every server.
-				stub := stubs[(i+i / *clients)%len(stubs)]
+				stub := stubs[(i + i / *clients)%len(stubs)]
 				sent := time.Now()
 				resp, err := stub.CheckLimit(context.Background(), &pb.CheckLimitRequest{ClientId: clientID(i), TokensRequested: 1})
 				r.latencies = append(r.latencies, time.Since(sent))
@@ -96,6 +97,7 @@ func main() {
 	}
 	wg.Wait()
 	elapsed := time.Since(start)
+	clockJump := stopWatching()
 
 	var sum result
 	for _, r := range results {
@@ -113,7 +115,10 @@ func main() {
 	}
 
 	// Each client can use its full bucket plus what is refilled during the run.
-	limit := *clients * int(math.Floor(float64(status.Capacity)+status.RefillRate*elapsed.Seconds()))
+	limitAfter := func(elapsed time.Duration) int {
+		return *clients * int(math.Floor(float64(status.Capacity)+status.RefillRate*elapsed.Seconds()))
+	}
+	limit := limitAfter(elapsed)
 
 	fmt.Printf("Servers:      %d\n", len(stubs))
 	fmt.Printf("Load:         %d requests, %d clients, %d concurrent, target %d req/s\n", total, *clients, *concurrency, *rps)
@@ -123,21 +128,82 @@ func main() {
 	fmt.Printf("Denied:       %d\n", sum.denied)
 	fmt.Printf("Errors:       %d\n", sum.errors)
 
-	failed := false
-	if sum.allowed > limit {
-		fmt.Printf("FAIL: %d requests over the limit were allowed\n", sum.allowed-limit)
-		failed = true
+	if clockJump > 0 {
+		fmt.Printf("Clock:        this machine's clock jumped forward by %v during the test\n", clockJump.Round(time.Millisecond))
 	}
+
 	if sum.errors > 0 {
 		fmt.Printf("FAIL: some requests failed, for example: %v\n", sum.firstError)
-		failed = true
 	}
-	if failed {
+	verdict, ok := judge(total, sum.allowed, limit, limitAfter(elapsed+clockJump))
+	fmt.Println(verdict)
+	if !ok || sum.errors > 0 {
 		os.Exit(1)
 	}
-	if total <= limit {
-		fmt.Println("NOTE: too few requests to reach the limit, so this run did not test it")
-		return
+}
+
+// judge compares the allowed requests with the limit. limitWithJump also counts the
+// refill for any forward jump of the clock, because the servers refill by the Redis
+// clock. An excess that a jump could explain is not a pass: it needs another run.
+func judge(total, allowed, limit, limitWithJump int) (verdict string, ok bool) {
+	switch {
+	case allowed > limitWithJump:
+		return fmt.Sprintf("FAIL: %d requests over the limit were allowed", allowed-limitWithJump), false
+	case allowed > limit:
+		return fmt.Sprintf("INCONCLUSIVE: %d requests over the limit were allowed, which the clock jump could explain "+
+			"if Redis uses this machine's clock. Run the test again.", allowed-limit), false
+	case total <= limit:
+		return "NOTE: too few requests to reach the limit, so this run did not test it", true
+	default:
+		return "PASS: the limit held", true
 	}
-	fmt.Println("PASS: the limit held")
+}
+
+// watchClock watches for forward jumps of the wall clock, which the monotonic clock
+// that measures the test does not see. The returned function stops it and returns the
+// total length of the jumps.
+func watchClock() (stop func() time.Duration) {
+	start := time.Now()
+	offset := func() time.Duration { // of the wall clock from the monotonic clock
+		now := time.Now()
+		return now.Round(0).Sub(start.Round(0)) - now.Sub(start)
+	}
+
+	done := make(chan struct{})
+	total := make(chan time.Duration)
+	go func() {
+		var jumps jumpCounter
+		ticker := time.NewTicker(20 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ticker.C:
+				jumps.add(offset())
+			case <-done:
+				jumps.add(offset())
+				total <- jumps.forward
+				return
+			}
+		}
+	}()
+	return func() time.Duration {
+		close(done)
+		return <-total
+	}
+}
+
+// jumpCounter adds up the forward changes of a clock offset. Backward changes do not
+// cancel them, because a bucket has already been refilled by then.
+type jumpCounter struct {
+	last, forward time.Duration
+}
+
+func (c *jumpCounter) add(offset time.Duration) {
+	const noise = time.Millisecond
+	if change := offset - c.last; change > noise {
+		c.forward += change
+		c.last = offset
+	} else if change < -noise {
+		c.last = offset
+	}
 }
