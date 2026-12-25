@@ -286,6 +286,7 @@ Available at `http://localhost:8080/metrics`:
 - `rate_limiter_active_clients` - Number of active clients
 - `rate_limiter_token_bucket_size` - Current token levels per client
 - `rate_limiter_request_duration_seconds` - Request latency histogram
+- `rate_limiter_redis_up` - 1 if limits are shared through Redis, 0 if this instance has fallen back to in-memory limits
 
 ### Grafana Dashboards
 
@@ -375,7 +376,8 @@ kubectl logs -n ratelimiter <pod-name>
 - Verify Redis is running: `redis-cli ping`
 - Check network connectivity
 - Review firewall rules
-- Service automatically falls back to in-memory mode
+- Service automatically falls back to in-memory mode, and returns to Redis within seconds of it coming back
+- In-memory limits are per instance, so N instances may together allow up to N times the limit until then
 
 **High latency:**
 - Check Redis performance

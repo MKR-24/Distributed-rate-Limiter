@@ -120,16 +120,9 @@ func main() {
 
 	if config.Redis.Enabled {
 		redisAddr := fmt.Sprintf("%s:%d", config.Redis.Host, config.Redis.Port)
-		redisManager, err = ratelimiter.NewRedisManager(rlConfig, redisAddr,"", 0)
-		if err != nil {
-			log.Printf("Failed to connect to Redis: %v", err)
-			log.Println("Falling back to in-memory rate limiter")
-			limiter = ratelimiter.NewManager(rlConfig)
-		} else{
-			log.Printf("Using Redis-backed rate limiter")
-			limiter = redisManager
-			defer redisManager.Close()
-		}
+		redisManager = ratelimiter.NewRedisManager(rlConfig, redisAddr, "", 0)
+		limiter = redisManager
+		defer redisManager.Close()
 	} else {
 		log.Printf("Using in-memory rate limiter")
 		limiter = ratelimiter.NewManager(rlConfig)
@@ -139,7 +132,13 @@ func main() {
 	go func() {
 		http.Handle("/metrics", promhttp.Handler())
 		http.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
+			// Stay healthy without Redis: restarting the instance would not help,
+			// and it still enforces in-memory limits.
 			w.WriteHeader(http.StatusOK)
+			if redisManager != nil && redisManager.Degraded() {
+				w.Write([]byte("OK (degraded: Redis unavailable, using in-memory limits)"))
+				return
+			}
 			w.Write([]byte("OK"))
 		})
 		metricsAddr := ":8080"
