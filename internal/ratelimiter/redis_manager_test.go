@@ -19,12 +19,12 @@ func newTestManager(t *testing.T, addr string, capacity int32) *RedisManager {
 	return rm
 }
 
-func waitUntilRecovered(t *testing.T, rm *RedisManager) {
+func waitUntilDegraded(t *testing.T, rm *RedisManager, want bool) {
 	t.Helper()
 	deadline := time.Now().Add(5 * redisProbeInterval)
-	for rm.Degraded() {
+	for rm.Degraded() != want {
 		if time.Now().After(deadline) {
-			t.Fatal("manager did not return to Redis")
+			t.Fatalf("manager did not reach degraded=%v", want)
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
@@ -102,7 +102,7 @@ func TestRedisManager_LimitsDuringOutageAndRecovers(t *testing.T) {
 	if err := mr.Restart(); err != nil {
 		t.Fatal(err)
 	}
-	waitUntilRecovered(t, rm)
+	waitUntilDegraded(t, rm, false)
 	if got := countAllowed(rm, "client", 50); got != 5 {
 		t.Errorf("allowed %d requests after recovery, want the 5 left in Redis", got)
 	}
@@ -112,6 +112,19 @@ func TestRedisManager_LimitsDuringOutageAndRecovers(t *testing.T) {
 	if got := countAllowed(rm, "client", 50); got != 0 {
 		t.Errorf("allowed %d requests in a second outage, want 0", got)
 	}
+}
+
+func TestRedisManager_NoticesOutageWithoutTraffic(t *testing.T) {
+	mr := miniredis.RunT(t)
+	rm := newTestManager(t, mr.Addr(), 10)
+
+	mr.Close()
+	waitUntilDegraded(t, rm, true)
+
+	if err := mr.Restart(); err != nil {
+		t.Fatal(err)
+	}
+	waitUntilDegraded(t, rm, false)
 }
 
 func TestRedisManager_StartsWithoutRedis(t *testing.T) {
@@ -127,7 +140,7 @@ func TestRedisManager_StartsWithoutRedis(t *testing.T) {
 	if err := mr.Restart(); err != nil {
 		t.Fatal(err)
 	}
-	waitUntilRecovered(t, rm)
+	waitUntilDegraded(t, rm, false)
 	rm.CheckLimit("client", 1)
 	if !mr.Exists("ratelimit:client") {
 		t.Error("manager should use Redis once it is back")
